@@ -75,7 +75,7 @@ lspmux status
 
 Homebrew writes the service log to `$(brew --prefix)/var/log/lspmux.log`.
 
-Firefox settings are applied via a managed `user.js` in the active Firefox profile, and selected extensions are copied into that profile's `extensions/` directory. Launch Firefox once so it creates a profile, quit Firefox, run `chezmoi apply` again, and then launch Firefox again.
+Firefox settings are applied via a managed `user.js` in the active Firefox profile, and selected extensions are copied into that profile's `extensions/` directory. Launch Firefox once so it creates a profile, quit Firefox, run `chezmoi apply` again, and then launch Firefox again. If macOS denies the terminal access to the Firefox profile data, both hooks skip it. Run `chezmoi apply` from a terminal with access if you want to apply the Firefox settings and extensions.
 
 One local extra is still referenced but not managed here. Add it manually if you use it:
 

@@ -9,7 +9,9 @@ profiles_ini="$firefox_base/profiles.ini"
 installs_ini="$firefox_base/installs.ini"
 local_source_dir="${FIREFOX_EXTENSION_SOURCE_DIR:-}"
 
-if [ ! -d "$profiles_dir" ] || [ ! -f "$profiles_ini" ]; then
+# macOS can expose Firefox file metadata while denying read access.
+if [ ! -d "$profiles_dir" ] || [ ! -r "$profiles_dir" ] || [ ! -x "$profiles_dir" ] ||
+   [ ! -f "$profiles_ini" ] || [ ! -r "$profiles_ini" ]; then
   exit 0
 fi
 
@@ -17,7 +19,9 @@ find_profile_from_installs() {
   local relative_path
   local profile_dir
 
-  [ -f "$installs_ini" ] || return 1
+  if [ ! -f "$installs_ini" ] || [ ! -r "$installs_ini" ]; then
+    return 1
+  fi
 
   while IFS= read -r relative_path; do
     [ -n "$relative_path" ] || continue
