@@ -1,5 +1,6 @@
 **/.DS_Store
 lazy-lock.json
+tests
 tmp
 .pi/agent/mcp.json
 .pi/agent/extensions/clickhouse

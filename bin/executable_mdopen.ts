@@ -2,26 +2,81 @@
 
 // Pinned through mise so a project's Node version can't override it; Node 24
 // runs this file directly via type stripping. Dependencies are loaded by the
-// generated page, so this script only uses the Node standard library.
+// served page, so this script only uses the Node standard library.
 
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { readFile, realpath, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { createReadStream, watch } from "node:fs";
+import { readFile, realpath, stat } from "node:fs/promises";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
+import type { AddressInfo } from "node:net";
+import {
+  basename,
+  dirname,
+  extname,
+  isAbsolute,
+  join,
+  relative,
+  sep,
+} from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const HELP = `Usage: mdopen.ts [--no-open] <markdown-file>
 
-Render a markdown file to a temporary HTML file and open it in the browser.
+Preview a markdown file in the browser through a local server. The page
+re-renders when the file changes, and links to other markdown files open their
+previews. Only files within the directory mdopen was launched from are served.
+The server runs in the foreground until interrupted, or until shortly after the
+last preview tab closes.
 Markdown is rendered client-side with micromark (GFM), and Mermaid code fences
 with Pele. Without network access the page shows the markdown source.
 Task checkboxes are interactive; changes are not saved to the markdown file.
 
 Options:
-  --no-open   Generate the HTML file but do not open it
+  --no-open   Print the preview URL but do not open it
   -h, --help  Show this help
 `;
+
+// The server exits once no preview has been connected for IDLE_MS, or if none
+// connects within STARTUP_MS. The grace period covers reloads and navigation.
+const IDLE_MS = 30_000;
+const STARTUP_MS = 5 * 60_000;
+const MARKDOWN = /\.(md|markdown)$/i;
+const DIRECTORY_INDEXES = ["README.md", "readme.md", "index.md"];
+const CONTENT_TYPES: Record<string, string> = {
+  ".avif": "image/avif",
+  ".gif": "image/gif",
+  ".ico": "image/x-icon",
+  ".jpeg": "image/jpeg",
+  ".jpg": "image/jpeg",
+  ".pdf": "application/pdf",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".webp": "image/webp",
+};
+const TEXT = new Set([
+  ".css",
+  ".csv",
+  ".go",
+  ".html",
+  ".js",
+  ".json",
+  ".log",
+  ".markdown",
+  ".md",
+  ".py",
+  ".sh",
+  ".toml",
+  ".ts",
+  ".txt",
+  ".yaml",
+  ".yml",
+]);
 
 async function main() {
   const args = process.argv.slice(2);
@@ -43,33 +98,36 @@ async function main() {
     process.exit(1);
   }
 
+  const directory = await realpath(process.cwd());
   const absolutePath = await realpath(inputPath).catch(() => {
     console.error(`File not found: ${inputPath}`);
     process.exit(1);
   });
+  if (!isWithin(directory, absolutePath)) {
+    console.error(`File is outside the working directory: ${inputPath}`);
+    process.exit(1);
+  }
 
-  const markdown = await readFile(absolutePath, "utf8").catch(
-    (error: unknown) => {
-      console.error(`Could not read ${absolutePath}`);
-      if (error instanceof Error) {
-        console.error(error.message);
-      }
-      process.exit(1);
-    },
-  );
+  const isFile = await stat(absolutePath).then((info) => info.isFile());
+  if (!isFile) {
+    console.error(`Not a file: ${absolutePath}`);
+    process.exit(1);
+  }
 
-  const title = basename(absolutePath);
-  const html = buildDocument({ title, sourcePath: absolutePath, markdown });
+  const base = await serve(directory).catch((error: unknown) => {
+    console.error("Could not start the preview server");
+    if (error instanceof Error) {
+      console.error(error.message);
+    }
+    process.exit(1);
+  });
 
-  const outputPath = join(
-    tmpdir(),
-    `mdopen-${safeStem(title)}-${randomBytes(4).toString("hex")}.html`,
-  );
-  await writeFile(outputPath, html, { flag: "wx", mode: 0o600 });
-  console.log(outputPath);
+  const url = base + pathToFileURL(absolutePath).pathname;
+  console.log(url);
+  console.error("Press Ctrl-C to stop the preview server.");
 
   if (!noOpen) {
-    await promisify(execFile)("open", [outputPath]).catch(
+    await promisify(execFile)("open", [url]).catch(
       (error: unknown) => {
         const stderr = typeof error === "object" && error !== null &&
             "stderr" in error && typeof error.stderr === "string"
@@ -86,22 +144,195 @@ async function main() {
   }
 }
 
+function isWithin(directory: string, filePath: string): boolean {
+  const localPath = relative(directory, filePath);
+  return !isAbsolute(localPath) && localPath !== ".." &&
+    !localPath.startsWith(`..${sep}`);
+}
+
+async function resolveServedPath(directory: string, filePath: string) {
+  if (!isWithin(directory, filePath)) {
+    return undefined;
+  }
+  const resolved = await realpath(filePath).catch(() => undefined);
+  return resolved !== undefined && isWithin(directory, resolved)
+    ? resolved
+    : undefined;
+}
+
+// Serves files within directory under a random token: /<token>/abs/path.
+// Mirroring paths lets relative links and images resolve without rewriting.
+// Resolves with the base URL once listening.
+function serve(directory: string): Promise<string> {
+  const root = `/${randomBytes(16).toString("base64url")}`;
+  let host = "";
+  let clients = 0;
+  let idleTimer = setTimeout(() => process.exit(0), STARTUP_MS);
+
+  const connected = () => {
+    clients++;
+    clearTimeout(idleTimer);
+  };
+  const disconnected = () => {
+    clients--;
+    if (clients === 0) {
+      idleTimer = setTimeout(() => process.exit(0), IDLE_MS);
+    }
+  };
+
+  const handle = async (req: IncomingMessage, res: ServerResponse) => {
+    // Rejects DNS rebinding; the token keeps other local users and sites out.
+    if (req.headers.host !== host) {
+      return send(res, 403, "Forbidden");
+    }
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      return send(res, 405, "Method not allowed");
+    }
+
+    const url = new URL(req.url ?? "/", `http://${host}`);
+    if (!url.pathname.startsWith(`${root}/`)) {
+      return send(res, 404, "Not found");
+    }
+
+    let filePath: string;
+    try {
+      filePath = fileURLToPath(
+        new URL(url.pathname.slice(root.length), "file://"),
+      );
+    } catch {
+      return send(res, 400, "Bad path");
+    }
+
+    const resolved = await resolveServedPath(directory, filePath);
+    if (resolved === undefined) {
+      return send(res, 404, "Not found");
+    }
+    const info = await stat(resolved).catch(() => undefined);
+    if (info?.isDirectory()) {
+      for (const name of DIRECTORY_INDEXES) {
+        const indexPath = join(filePath, name);
+        const index = await resolveServedPath(directory, indexPath);
+        if (index && await stat(index).then((s) => s.isFile(), () => false)) {
+          res.writeHead(302, {
+            location: root + pathToFileURL(indexPath).pathname,
+          });
+          res.end();
+          return;
+        }
+      }
+    }
+    if (!info?.isFile()) {
+      return send(res, 404, "Not found");
+    }
+
+    const isMarkdown = MARKDOWN.test(filePath);
+
+    if (isMarkdown && url.searchParams.has("events")) {
+      streamChanges(req, res, resolved);
+      connected();
+      req.on("close", disconnected);
+      return;
+    }
+
+    if (isMarkdown && !url.searchParams.has("raw")) {
+      const markdown = await readFile(resolved, "utf8");
+      const html = buildDocument({ root, sourcePath: filePath, markdown });
+      res.writeHead(200, {
+        "cache-control": "no-store",
+        "content-type": "text/html; charset=utf-8",
+      });
+      res.end(req.method === "HEAD" ? undefined : html);
+      return;
+    }
+
+    const extension = extname(filePath).toLowerCase();
+    res.writeHead(200, {
+      "cache-control": "no-store",
+      "content-length": info.size,
+      // Static files never run as this origin's scripts.
+      "content-security-policy": "sandbox",
+      "content-type": CONTENT_TYPES[extension] ??
+        (TEXT.has(extension)
+          ? "text/plain; charset=utf-8"
+          : "application/octet-stream"),
+      "x-content-type-options": "nosniff",
+    });
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    createReadStream(resolved).on("error", () => res.destroy()).pipe(res);
+  };
+
+  const server = createServer((req, res) => {
+    handle(req, res).catch(() => {
+      if (res.headersSent) {
+        res.destroy();
+      } else {
+        send(res, 500, "Internal error");
+      }
+    });
+  });
+
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as AddressInfo;
+      host = `127.0.0.1:${port}`;
+      resolve(`http://${host}${root}`);
+    });
+  });
+}
+
+// Sends an event whenever the file changes. Watches the parent directory
+// because editors often save by renaming a new file over the old one.
+function streamChanges(
+  req: IncomingMessage,
+  res: ServerResponse,
+  filePath: string,
+) {
+  res.writeHead(200, {
+    "cache-control": "no-store",
+    "content-type": "text/event-stream",
+  });
+  res.write(": connected\n\n");
+
+  const name = basename(filePath);
+  let debounce: NodeJS.Timeout | undefined;
+  const watcher = watch(dirname(filePath), (_event, changed) => {
+    if (changed !== null && changed !== name) {
+      return;
+    }
+    clearTimeout(debounce);
+    debounce = setTimeout(() => res.write("data: change\n\n"), 100);
+  });
+  watcher.on("error", () => res.end());
+
+  req.on("close", () => {
+    clearTimeout(debounce);
+    watcher.close();
+  });
+}
+
+function send(res: ServerResponse, status: number, message: string) {
+  res.writeHead(status, { "content-type": "text/plain; charset=utf-8" });
+  res.end(message);
+}
+
 function buildDocument(
-  { title, sourcePath, markdown }: {
-    title: string;
+  { root, sourcePath, markdown }: {
+    root: string;
     sourcePath: string;
     markdown: string;
   },
 ): string {
-  const scriptSourcePath = JSON.stringify(sourcePath);
-
   return `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light">
-    <title>${escapeHtml(title)}</title>
+    <title>${escapeHtml(basename(sourcePath))}</title>
     <style>
       :root {
         color-scheme: light;
@@ -225,9 +456,13 @@ function buildDocument(
   }</pre></div>
     </main>
     <script type="module">
-      const sourcePath = ${scriptSourcePath};
-      const sourceUrl = new URL(sourcePath, "file://");
+      const root = ${scriptString(root)};
       const content = document.getElementById("content");
+      const source = document.getElementById("markdown-source");
+
+      let render = (markdown) => {
+        source.textContent = markdown;
+      };
 
       let modules;
       try {
@@ -246,54 +481,78 @@ function buildDocument(
 
       if (modules) {
         const [{ micromark }, { gfm, gfmHtml }, { mount }] = modules;
-        const markdown = document.getElementById("markdown-source").textContent;
-        content.innerHTML = micromark(markdown, {
-          extensions: [gfm()],
-          htmlExtensions: [gfmHtml(), {
-            enter: {
-              // Same as the default, minus disabled: checkboxes stay clickable.
-              taskListCheck() {
-                this.tag('<input type="checkbox" ');
+
+        render = (markdown) => {
+          content.innerHTML = micromark(markdown, {
+            extensions: [gfm()],
+            htmlExtensions: [gfmHtml(), {
+              enter: {
+                // Same as the default, minus disabled: checkboxes stay clickable.
+                taskListCheck() {
+                  this.tag('<input type="checkbox" ');
+                },
               },
-            },
-          }],
-        });
+            }],
+          });
 
-        for (const code of content.querySelectorAll("pre > code.language-mermaid")) {
-          const element = document.createElement("div");
-          element.className = "mermaid";
-          element.textContent = code.textContent.replace(/\\n$/, "");
-          code.parentElement.replaceWith(element);
-        }
-
-        for (const image of content.querySelectorAll("img[src]")) {
-          const src = image.getAttribute("src");
-          if (!src || src.startsWith("#") || /^[a-zA-Z][a-zA-Z\\d+.-]*:/.test(src)) {
-            continue;
+          for (const code of content.querySelectorAll("pre > code.language-mermaid")) {
+            const element = document.createElement("div");
+            element.className = "mermaid";
+            element.textContent = code.textContent.replace(/\\n$/, "");
+            code.parentElement.replaceWith(element);
           }
-          image.src = new URL(src, sourceUrl).href;
-        }
 
-        for (const link of content.querySelectorAll("a[href]")) {
-          const href = link.getAttribute("href");
-          if (!href || href.startsWith("#") || /^[a-zA-Z][a-zA-Z\\d+.-]*:/.test(href)) {
-            continue;
+          // Page paths mirror the filesystem below root, so relative URLs
+          // already resolve; absolute paths need the prefix.
+          for (const element of content.querySelectorAll("img[src], a[href]")) {
+            const attribute = element.tagName === "IMG" ? "src" : "href";
+            const value = element.getAttribute(attribute);
+            if (value.startsWith("/") && !value.startsWith("//")) {
+              element.setAttribute(attribute, root + value);
+            }
           }
-          link.href = new URL(href, sourceUrl).href;
-        }
 
-        for (const element of content.querySelectorAll(".mermaid")) {
-          mount(element, element.textContent, { onError: console.error });
-        }
+          for (const element of content.querySelectorAll(".mermaid")) {
+            mount(element, element.textContent, { onError: console.error });
+          }
+        };
+
+        render(source.textContent);
       }
+
+      // Re-render in place on change, which keeps the scroll position.
+      let latest = 0;
+      const events = new EventSource(location.pathname + "?events");
+      events.onmessage = async () => {
+        const request = ++latest;
+        try {
+          const response = await fetch(location.pathname + "?raw", { cache: "no-store" });
+          if (!response.ok) {
+            throw new Error(response.status + " " + response.statusText);
+          }
+          const markdown = await response.text();
+          if (request === latest) {
+            render(markdown);
+          }
+        } catch (error) {
+          console.error(error);
+        }
+      };
+
+      // Pages restored from the back/forward cache have lost their event stream.
+      addEventListener("pageshow", (event) => {
+        if (event.persisted) {
+          location.reload();
+        }
+      });
     </script>
   </body>
 </html>`;
 }
 
-function safeStem(fileName: string): string {
-  return fileName.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_-]+/g, "-") ||
-    "note";
+// Serializes a string for an inline script without allowing </script>.
+function scriptString(value: string): string {
+  return JSON.stringify(value).replaceAll("<", "\\u003c");
 }
 
 function escapeHtml(value: string): string {
