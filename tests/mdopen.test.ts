@@ -26,7 +26,7 @@ test("mdopen serves only files under its launch directory", async (t) => {
 
   const cwd = join(temp, "project");
   const outside = join(temp, "project-other"); // Shared prefix is not containment.
-  const docs = join(cwd, "docs");
+  const docs = join(cwd, "docs # notes");
   const escapeIndex = join(cwd, "escape-index");
   const secret = join(outside, "private.md");
   const directories = [docs, escapeIndex, outside];
@@ -36,7 +36,7 @@ test("mdopen serves only files under its launch directory", async (t) => {
   await Promise.all([
     writeFile(secret, "private fixture"),
     writeFile(join(cwd, "notes.md"), "# Local notes"),
-    writeFile(join(cwd, "asset.txt"), "local asset"),
+    writeFile(join(cwd, "asset%.txt"), "local asset"),
     writeFile(join(docs, "README.md"), "# Local docs"),
     symlink(secret, join(cwd, "escape.md")),
     symlink(outside, join(cwd, "escape-dir")),
@@ -58,7 +58,7 @@ test("mdopen serves only files under its launch directory", async (t) => {
 
   const child = spawn(
     process.execPath,
-    [script, "--no-open", "docs/README.md"],
+    [script, "--no-open", join(docs, "README.md")],
     {
       cwd,
       stdio: ["ignore", "pipe", "inherit"],
@@ -73,9 +73,14 @@ test("mdopen serves only files under its launch directory", async (t) => {
     lines.close();
     assert.equal(typeof line, "string");
     const preview = new URL(line);
-    const base = preview.origin + "/" + preview.pathname.split("/")[1];
+    const token = preview.pathname.split("/")[1];
+    assert.match(token, /^[\w-]+$/);
+    const docsURL = "/docs%20%23%20notes";
+    const docURL = `${docsURL}/README.md`;
+    assert.equal(preview.pathname, `/${token}${docURL}`);
+    const base = `${preview.origin}/${token}`;
     const request = (path: string, query = "", method = "GET") =>
-      fetch(base + pathToFileURL(path).pathname + query, {
+      fetch(base + path + query, {
         method,
         redirect: "manual",
         signal: AbortSignal.timeout(3000),
@@ -85,29 +90,35 @@ test("mdopen serves only files under its launch directory", async (t) => {
       signal: AbortSignal.timeout(3000),
     });
     assert.equal(markdown.status, 200);
-    assert.match(await markdown.text(), /# Local docs/);
+    const html = await markdown.text();
+    assert.match(html, /# Local docs/);
+    assert.ok(html.includes('class="source-path">docs # notes/README.md'));
+    assert.ok(!html.includes(cwd), "preview contains the absolute path");
     for (const name of ["notes.md", "local-link.md"]) {
-      const raw = await request(join(cwd, name), "?raw");
+      const raw = await request(`/${name}`, "?raw");
       assert.equal(raw.status, 200);
       assert.equal(await raw.text(), "# Local notes");
     }
-    const asset = await request(join(cwd, "asset.txt"));
+    const asset = await fetch(new URL("../asset%25.txt", preview), {
+      signal: AbortSignal.timeout(3000),
+    });
     assert.equal(asset.status, 200);
     assert.equal(await asset.text(), "local asset");
 
-    const index = await request(docs);
+    const index = await request(docsURL);
     assert.equal(index.status, 302);
     assert.equal(index.headers.get("location"), preview.pathname);
 
-    const events = await request(join(docs, "README.md"), "?events");
+    const events = await request(docURL, "?events");
     assert.equal(events.status, 200);
     assert.equal(events.headers.get("content-type"), "text/event-stream");
     await events.body?.cancel();
 
     const escapingPaths = [
-      secret,
-      join(cwd, "escape.md"),
-      join(cwd, "escape-dir", "private.md"),
+      pathToFileURL(secret).pathname,
+      "/../project-other/private.md",
+      "/escape.md",
+      "/escape-dir/private.md",
     ];
     for (const denied of escapingPaths) {
       for (const query of ["", "?raw", "?events"]) {
@@ -117,9 +128,13 @@ test("mdopen serves only files under its launch directory", async (t) => {
       }
       assert.equal((await request(denied, "", "HEAD")).status, 404);
     }
-    const deniedIndex = await request(escapeIndex);
+    const deniedIndex = await request("/escape-index");
     assert.equal(deniedIndex.status, 404);
     await deniedIndex.body?.cancel();
+
+    const encodedSeparator = await request("/..%2Fproject-other/private.md");
+    assert.equal(encodedSeparator.status, 400);
+    await encodedSeparator.body?.cancel();
   } finally {
     child.kill();
     await exited;

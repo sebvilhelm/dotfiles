@@ -23,16 +23,15 @@ import {
   relative,
   sep,
 } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const HELP = `Usage: mdopen.ts [--no-open] <markdown-file>
 
 Preview a markdown file in the browser through a local server. The page
 re-renders when the file changes, and links to other markdown files open their
-previews. Only files within the directory mdopen was launched from are served.
-The server runs in the foreground until you press Ctrl-C, even if no preview
-is connected.
+previews. Preview URLs are relative to the directory mdopen was launched from;
+files outside that directory are not served. The server runs in the foreground
+until you press Ctrl-C, even if no preview is connected.
 Markdown is rendered client-side with micromark (GFM), and Mermaid code fences
 with Pele. Without network access the page shows the markdown source.
 Task checkboxes are interactive; changes are not saved to the markdown file.
@@ -118,7 +117,8 @@ async function main() {
     process.exit(1);
   });
 
-  const url = base + pathToFileURL(absolutePath).pathname;
+  const url = base +
+    encodeURLPath(relative(directory, absolutePath).split(sep));
   console.log(url);
   console.error("Press Ctrl-C to stop the preview server.");
 
@@ -156,8 +156,12 @@ async function resolveServedPath(directory: string, filePath: string) {
     : undefined;
 }
 
-// Serves files within directory under a random token: /<token>/abs/path.
-// Mirroring paths lets relative links and images resolve without rewriting.
+function encodeURLPath(segments: string[]): string {
+  return "/" + segments.map(encodeURIComponent).join("/");
+}
+
+// Serves files within directory at /<token>/<path relative to directory>.
+// Keeping their relative paths lets links and images resolve in the browser.
 // Resolves with the base URL once listening.
 function serve(directory: string): Promise<string> {
   const root = `/${randomBytes(16).toString("base64url")}`;
@@ -177,15 +181,25 @@ function serve(directory: string): Promise<string> {
       return send(res, 404, "Not found");
     }
 
-    let filePath: string;
+    let segments: string[];
     try {
-      filePath = fileURLToPath(
-        new URL(url.pathname.slice(root.length), "file://"),
-      );
+      segments = url.pathname.slice(root.length + 1).split("/")
+        .filter(Boolean).map(decodeURIComponent);
     } catch {
       return send(res, 400, "Bad path");
     }
+    // Decoding must not turn one URL segment into multiple path components.
+    if (
+      segments.some((segment) =>
+        segment === "." || segment === ".." || segment.includes("/") ||
+        segment.includes("\0") ||
+        (sep === "\\" && (segment.includes("\\") || segment.includes(":")))
+      )
+    ) {
+      return send(res, 400, "Bad path");
+    }
 
+    const filePath = join(directory, ...segments);
     const resolved = await resolveServedPath(directory, filePath);
     if (resolved === undefined) {
       return send(res, 404, "Not found");
@@ -197,7 +211,7 @@ function serve(directory: string): Promise<string> {
         const index = await resolveServedPath(directory, indexPath);
         if (index && await stat(index).then((s) => s.isFile(), () => false)) {
           res.writeHead(302, {
-            location: root + pathToFileURL(indexPath).pathname,
+            location: root + encodeURLPath([...segments, name]),
           });
           res.end();
           return;
@@ -217,7 +231,11 @@ function serve(directory: string): Promise<string> {
 
     if (isMarkdown && !url.searchParams.has("raw")) {
       const markdown = await readFile(resolved, "utf8");
-      const html = buildDocument({ root, sourcePath: filePath, markdown });
+      const html = buildDocument({
+        root,
+        sourcePath: segments.join("/"),
+        markdown,
+      });
       res.writeHead(200, {
         "cache-control": "no-store",
         "content-type": "text/html; charset=utf-8",
@@ -483,8 +501,8 @@ function buildDocument(
             code.parentElement.replaceWith(element);
           }
 
-          // Page paths mirror the filesystem below root, so relative URLs
-          // already resolve; absolute paths need the prefix.
+          // Relative URLs already resolve. A leading slash means relative
+          // to the launch directory, so add the preview token prefix.
           for (const element of content.querySelectorAll("img[src], a[href]")) {
             const attribute = element.tagName === "IMG" ? "src" : "href";
             const value = element.getAttribute(attribute);
