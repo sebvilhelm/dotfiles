@@ -31,8 +31,8 @@ const HELP = `Usage: mdopen.ts [--no-open] <markdown-file>
 Preview a markdown file in the browser through a local server. The page
 re-renders when the file changes, and links to other markdown files open their
 previews. Only files within the directory mdopen was launched from are served.
-The server runs in the foreground until interrupted, or until shortly after the
-last preview tab closes.
+The server runs in the foreground until you press Ctrl-C, even if no preview
+is connected.
 Markdown is rendered client-side with micromark (GFM), and Mermaid code fences
 with Pele. Without network access the page shows the markdown source.
 Task checkboxes are interactive; changes are not saved to the markdown file.
@@ -42,10 +42,6 @@ Options:
   -h, --help  Show this help
 `;
 
-// The server exits once no preview has been connected for IDLE_MS, or if none
-// connects within STARTUP_MS. The grace period covers reloads and navigation.
-const IDLE_MS = 30_000;
-const STARTUP_MS = 5 * 60_000;
 const MARKDOWN = /\.(md|markdown)$/i;
 const DIRECTORY_INDEXES = ["README.md", "readme.md", "index.md"];
 const CONTENT_TYPES: Record<string, string> = {
@@ -166,19 +162,6 @@ async function resolveServedPath(directory: string, filePath: string) {
 function serve(directory: string): Promise<string> {
   const root = `/${randomBytes(16).toString("base64url")}`;
   let host = "";
-  let clients = 0;
-  let idleTimer = setTimeout(() => process.exit(0), STARTUP_MS);
-
-  const connected = () => {
-    clients++;
-    clearTimeout(idleTimer);
-  };
-  const disconnected = () => {
-    clients--;
-    if (clients === 0) {
-      idleTimer = setTimeout(() => process.exit(0), IDLE_MS);
-    }
-  };
 
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     // Rejects DNS rebinding; the token keeps other local users and sites out.
@@ -229,8 +212,6 @@ function serve(directory: string): Promise<string> {
 
     if (isMarkdown && url.searchParams.has("events")) {
       streamChanges(req, res, resolved);
-      connected();
-      req.on("close", disconnected);
       return;
     }
 
