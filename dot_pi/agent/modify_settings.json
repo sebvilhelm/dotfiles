@@ -39,12 +39,12 @@
 {{- /* Use a Lunar model by default on work machines; restore the managed
       OpenAI default when switching to personal use or retiring a GPT-6.1 default. */}}
 {{- $retiredModel := `(?i)(^|[/.])gpt-6\.1($|[-:*?])` }}
-{{- $lunarModels := list "anthropic.claude-haiku-5-5" "anthropic.claude-opus-5-5" "anthropic.claude-sonnet-5-5" "auto" "gpt-6.2-astra" "gpt-6-luna" "gpt-6.2-sol" "lunar-anthropic-auto" }}
+{{- $lunarModels := list "anthropic.claude-haiku-5-5" "anthropic.claude-opus-5-5" "anthropic.claude-sonnet-5-5" "auto" "gpt-6.1-sol" "gpt-6.2-astra" "gpt-6-luna" "gpt-6.2-sol" "lunar-anthropic-auto" }}
 {{- $openaiModels := list "gpt-6.2-sol" "gpt-6-luna" "gpt-6.2-astra" }}
 {{- if $work }}
   {{- $_ := set $settings "defaultProvider" "lunar" }}
-  {{- if not (has $settings.defaultModel $lunarModels) }}
-    {{- $_ := set $settings "defaultModel" "gpt-6.2-sol" }}
+  {{- if or (eq $settings.defaultModel "gpt-6.2-sol") (not (has $settings.defaultModel $lunarModels)) }}
+    {{- $_ := set $settings "defaultModel" "gpt-6.1-sol" }}
   {{- end }}
 {{- else if or (eq $settings.defaultProvider "lunar") (regexMatch $retiredModel (toString $settings.defaultModel)) }}
   {{- $_ := set $settings "defaultProvider" "openai" }}
@@ -92,16 +92,19 @@
   {{- $extensions = append $extensions $plannotatorExtension }}
 {{- end }}
 {{- $_ := set $settings "extensions" $extensions }}
-{{- /* Keep Lunar's model scope on work machines, excluding GPT-6.1 via
-      a minimatch negated extglob. Drop old explicit GPT-6.1 selections too. */}}
+{{- /* Keep Lunar's model scope on work machines, excluding other GPT-6.1 models
+      via a minimatch negated extglob. Add the managed GPT-6.1 Sol model explicitly. */}}
 {{- $scope := "lunar/!(gpt-6.1|gpt-6.1-*)" }}
 {{- $models := list }}
 {{- range $model := without $settings.enabledModels "lunar/*" $scope }}
-  {{- if and (not (regexMatch $retiredModel $model)) (or (not $work) (and (hasPrefix "lunar/" $model) (not (has $model $models)))) }}
+  {{- if and (or (not (regexMatch $retiredModel $model)) (and $work (eq $model "lunar/gpt-6.1-sol"))) (or (not $work) (and (hasPrefix "lunar/" $model) (not (has $model $models)))) }}
     {{- $models = append $models $model }}
   {{- end }}
 {{- end }}
 {{- if $work }}
+  {{- if not (has "lunar/gpt-6.1-sol" $models) }}
+    {{- $models = append $models "lunar/gpt-6.1-sol" }}
+  {{- end }}
   {{- $models = append $models $scope }}
 {{- end }}
 {{- $_ := set $settings "enabledModels" $models }}
